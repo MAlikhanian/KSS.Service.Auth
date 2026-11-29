@@ -9,7 +9,11 @@ namespace KSS.Dto
         // English = 10 is the other active language.
         public short PreferredLanguageId { get; set; } = 12;
         public string NationalId { get; set; } = string.Empty;
-        public DateTime DateOfBirth { get; set; } = new DateTime(1990, 1, 1);
+        /// <summary>
+        /// Null = unknown: the field is then left out of the request and Person records its own placeholder.
+        /// Sign-up collects no date of birth, so it always sends null.
+        /// </summary>
+        public DateTime? DateOfBirth { get; set; }
         public short BirthCountryId { get; set; } = 1;
         public short BirthRegionId { get; set; } = 1;
         public int BirthCityId { get; set; } = 1;

@@ -29,7 +29,6 @@ namespace KSS.Service.Service
         /// <summary>Refusal codes sign-up returns. The text reaches the Shell, which translates it.</summary>
         public const string AlreadyRegistered = "ALREADY_REGISTERED";
         public const string SignupNeedsReview = "SIGNUP_NEEDS_REVIEW";
-        public const string InvalidDateOfBirth = "INVALID_DATE_OF_BIRTH";
         public const string InvalidNationalId = "INVALID_NATIONAL_ID";
         public const string RateLimited = "RATE_LIMITED";
 
@@ -43,13 +42,8 @@ namespace KSS.Service.Service
             if (limit != SignupLimit.None)
                 throw Refused(RateLimited, limit == SignupLimit.PerIp ? "per-ip" : "per-code", canonical, ip);
 
-            // 0. Inputs. The date of birth is required (model validation refuses a missing one; this keeps the service
-            //    safe for any other caller). The national code is canonicalised by the SAME rule as Person (A1), so
-            //    a linked account's username equals Person.NationalId.
-            if (request.DateOfBirth is not DateOnly dateOfBirth)
-                throw Refused(InvalidDateOfBirth, "missing", null, ip);
-            if (dateOfBirth > DateOnly.FromDateTime(DateTime.UtcNow) || dateOfBirth < new DateOnly(1900, 1, 1))
-                throw Refused(InvalidDateOfBirth, "out-of-range", null, ip);
+            // 0. The national code is canonicalised by the SAME rule as Person (A1), so a linked account's username
+            //    equals Person.NationalId.
             var nationalId = canonical ?? throw Refused(InvalidNationalId, "canonicalize", null, ip);
 
             // 1. Local duplicate checks (Auth only). An older account may hold the code un-canonicalised: check both.
@@ -62,17 +56,17 @@ namespace KSS.Service.Service
                 throw Refused("DUPLICATE_PHONE", "phone", nationalId, ip);
 
             // 2. Resolve against Person, read only.
-            var resolved = await _personApiClient.ResolveForSignupAsync(nationalId, dateOfBirth);
+            var resolved = await _personApiClient.ResolveForSignupAsync(nationalId);
             await EnsureResolutionMayLinkAsync(resolved, ip);
 
             // 3. One transaction, committed LAST (A4): a failure anywhere below leaves no Auth user, so a retry is
-            //    never refused as "already registered". A Person created below survives a failure with the entered
-            //    date of birth, so the retry's Resolve returns Match and links it: never a second Person.
+            //    never refused as "already registered". A Person created below survives a failure, and the retry's
+            //    Resolve finds it by its code (Match) and links it: never a second Person.
             await using var transaction = await _userRepository.BeginRegistrationTransactionAsync();
 
             // Id, CreatedBy, CreatedAt are set by ApplyEntityDefaults. On the link branch the PersonId is set at
             // insert (A5); on NotFound the user stays unlinked and inactive until its Person exists.
-            var linkNow = resolved.Result is SignupResolution.Match or SignupResolution.MatchPlaceholderDob;
+            var linkNow = resolved.Result == SignupResolution.Match;
             var user = new User
             {
                 PersonId = linkNow ? resolved.PersonId : null,
@@ -95,8 +89,8 @@ namespace KSS.Service.Service
 
             if (!linkNow)
             {
-                // 4. NotFound: the only Person insert, with the ENTERED date of birth.
-                (personId, personCreated, resolution) = await CreateOrResolveAgainAsync(request, nationalId, dateOfBirth, tenantCompanyId, ip);
+                // 4. NotFound: the only Person insert.
+                (personId, personCreated, resolution) = await CreateOrResolveAgainAsync(request, nationalId, tenantCompanyId, ip);
             }
 
             try
@@ -117,21 +111,15 @@ namespace KSS.Service.Service
             {
                 if (personCreated)
                 {
-                    // The Person keeps the entered date of birth; the retry's Resolve links it. Id only, no PII.
+                    // The Person survives; the retry's Resolve finds it by code and links it. Id only, no PII.
                     _logger.LogError("Signup left an unlinked Person {PersonId}: {Type}", personId, ex.GetType().Name);
                 }
                 throw;
             }
 
-            var fill = resolution == SignupResolution.MatchPlaceholderDob;
             _logger.LogInformation(
-                "SignupLinkAudit action=link user={UserId} person={PersonId} result={Resolution} fill={Fill} ip={Ip} nationalId={Masked}",
-                user.Id, personId, resolution, fill, ip, NationalCode.Mask(nationalId));
-
-            // 7. After the commit (A3): fill a placeholder date of birth. A failure never fails the sign-up: the
-            //    account is already linked, and the fill is idempotent on Person's side.
-            if (fill)
-                await FillPlaceholderAfterLinkAsync(personId!.Value, dateOfBirth, user.Id);
+                "SignupLinkAudit action=link user={UserId} person={PersonId} result={Resolution} ip={Ip} nationalId={Masked}",
+                user.Id, personId, resolution, ip, NationalCode.Mask(nationalId));
 
             return _mapper.Map<UserDto>(user);
         }
@@ -141,12 +129,9 @@ namespace KSS.Service.Service
         {
             switch (resolved.Result)
             {
-                case SignupResolution.Mismatch:
-                    throw Refused(SignupNeedsReview, "mismatch", resolved.NationalId, ip);
                 case SignupResolution.Ambiguous:
                     throw Refused(SignupNeedsReview, "ambiguous", resolved.NationalId, ip);
                 case SignupResolution.Match:
-                case SignupResolution.MatchPlaceholderDob:
                     var personId = resolved.PersonId!.Value;
                     if (await _userRepository.CountAsync(u => u.PersonId == personId) > 0)
                         throw Refused(AlreadyRegistered, "person-held", resolved.NationalId, ip);
@@ -164,17 +149,17 @@ namespace KSS.Service.Service
         /// sign-up user.
         /// </summary>
         private async Task<(Guid? PersonId, bool Created, SignupResolution Resolution)> CreateOrResolveAgainAsync(
-            RegisterRequestDto request, string nationalId, DateOnly dateOfBirth, Guid? tenantCompanyId, string ip)
+            RegisterRequestDto request, string nationalId, Guid? tenantCompanyId, string ip)
         {
             // Leave SexId / Birth*Id at DTO defaults — the user fills them in from the profile page.
-            // PreferredLanguageId defaults to 12 (Persian). The date of birth is ALWAYS the entered one.
+            // PreferredLanguageId defaults to 12 (Persian). No date of birth: sign-up does not collect one, so the
+            // field is left out and Person records its own placeholder.
             var createPersonRequest = new CreatePersonRequestDto
             {
                 FirstName = request.FirstName,
                 LastName = request.LastName,
                 NationalId = nationalId,
                 BirthCountryId = request.CountryId ?? 1,
-                DateOfBirth = dateOfBirth.ToDateTime(TimeOnly.MinValue),
             };
 
             try
@@ -186,28 +171,11 @@ namespace KSS.Service.Service
             }
             catch (BusinessRuleException ex) when (ex.Message == "DUPLICATE_NATIONAL_ID")
             {
-                var again = await _personApiClient.ResolveForSignupAsync(nationalId, dateOfBirth);
+                var again = await _personApiClient.ResolveForSignupAsync(nationalId);
                 if (again.Result == SignupResolution.NotFound)
                     throw Refused(SignupNeedsReview, "create-duplicate", nationalId, ip);
                 await EnsureResolutionMayLinkAsync(again, ip);
                 return (again.PersonId, false, again.Result);
-            }
-        }
-
-        private async Task FillPlaceholderAfterLinkAsync(Guid personId, DateOnly dateOfBirth, Guid userId)
-        {
-            try
-            {
-                var result = await _personApiClient.FillPlaceholderDobAsync(personId, dateOfBirth, userId);
-                if (result is "Filled" or "AlreadyFilled")
-                    _logger.LogInformation("SignupLinkAudit action=fill user={UserId} person={PersonId} result={Result}", userId, personId, result);
-                else
-                    _logger.LogWarning("SignupLinkAudit action=fill user={UserId} person={PersonId} result={Result}", userId, personId,
-                        result == "NotPlaceholder" ? result : "unexpected");
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning("SignupLinkAudit action=fill-failed user={UserId} person={PersonId} type={Type}", userId, personId, ex.GetType().Name);
             }
         }
 

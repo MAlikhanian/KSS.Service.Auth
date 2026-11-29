@@ -1,4 +1,3 @@
-using System.Globalization;
 using KSS.Dto;
 using KSS.Helper;
 using KSS.Service.IService;
@@ -26,26 +25,7 @@ namespace KSS.Service.Service
             // single first/last name pair — write it under the caller's
             // preferred language so the name renders in that locale, and let
             // the user fill the other language from the profile page.
-            var payload = new
-            {
-                request.SexId,
-                request.PreferredLanguageId,
-                request.NationalId,
-                request.DateOfBirth,
-                request.BirthCountryId,
-                request.BirthRegionId,
-                request.BirthCityId,
-                Translations = new[]
-                {
-                    new
-                    {
-                        LanguageId = request.PreferredLanguageId,
-                        request.FirstName,
-                        request.LastName,
-                        FatherName = (string?)null,
-                    },
-                },
-            };
+            var payload = BuildCreatePayload(request);
 
             try
             {
@@ -66,13 +46,40 @@ namespace KSS.Service.Service
             }
         }
 
-        public async Task<SignupResolveResult> ResolveForSignupAsync(string nationalId, DateOnly dateOfBirth)
+        /// <summary>
+        /// The AddWithTranslation body. camelCase keys are written out (a dictionary's keys are not renamed by the JSON
+        /// policy). An unknown date of birth is LEFT OUT, never sent as a default date: Person records its own
+        /// placeholder.
+        /// </summary>
+        public static Dictionary<string, object?> BuildCreatePayload(CreatePersonRequestDto request)
         {
-            var body = new SignupResolveRequestDto
+            var payload = new Dictionary<string, object?>
             {
-                NationalId = nationalId,
-                DateOfBirth = dateOfBirth.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                ["sexId"] = request.SexId,
+                ["preferredLanguageId"] = request.PreferredLanguageId,
+                ["nationalId"] = request.NationalId,
+                ["birthCountryId"] = request.BirthCountryId,
+                ["birthRegionId"] = request.BirthRegionId,
+                ["birthCityId"] = request.BirthCityId,
+                ["translations"] = new[]
+                {
+                    new
+                    {
+                        LanguageId = request.PreferredLanguageId,
+                        request.FirstName,
+                        request.LastName,
+                        FatherName = (string?)null,
+                    },
+                },
             };
+            if (request.DateOfBirth is DateTime dateOfBirth)
+                payload["dateOfBirth"] = dateOfBirth.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+            return payload;
+        }
+
+        public async Task<SignupResolveResult> ResolveForSignupAsync(string nationalId)
+        {
+            var body = new SignupResolveRequestDto { NationalId = nationalId };
 
             SignupResolveResponseDto response;
             try
@@ -89,8 +96,8 @@ namespace KSS.Service.Service
 
         /// <summary>
         /// Turns the wire answer into a verdict, or throws. Only the exact result names are accepted (no numbers, no
-        /// case folding); PersonId must be present exactly for the two verdicts that name one Person; and Person's
-        /// canonical code must equal the one Auth sent, so the two services never disagree on the key.
+        /// case folding, no retired names); PersonId must be present exactly for Match; and Person's canonical code
+        /// must equal the one Auth sent, so the two services never disagree on the key.
         /// </summary>
         public static SignupResolveResult Validate(SignupResolveResponseDto? response, string sentCanonicalNationalId)
         {
@@ -101,7 +108,7 @@ namespace KSS.Service.Service
                 throw new InvalidOperationException("Person ResolveForSignup returned an unknown result");
 
             var result = Enum.Parse<SignupResolution>(response.Result);
-            var namesOnePerson = result is SignupResolution.Match or SignupResolution.MatchPlaceholderDob;
+            var namesOnePerson = result == SignupResolution.Match;
             var hasPerson = response.PersonId is Guid id && id != Guid.Empty;
             if (namesOnePerson != hasPerson)
                 throw new InvalidOperationException("Person ResolveForSignup returned a PersonId inconsistent with its result");
@@ -110,19 +117,6 @@ namespace KSS.Service.Service
                 throw new InvalidOperationException("Person ResolveForSignup canonicalised the national code differently");
 
             return new SignupResolveResult(result, namesOnePerson ? response.PersonId : null, response.NationalId);
-        }
-
-        public async Task<string> FillPlaceholderDobAsync(Guid personId, DateOnly dateOfBirth, Guid userId)
-        {
-            var body = new FillPlaceholderDobRequestDto
-            {
-                PersonId = personId,
-                DateOfBirth = dateOfBirth.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                UserId = userId,
-            };
-
-            var response = await _apiClient.Post<FillPlaceholderDobResponseDto, FillPlaceholderDobRequestDto>("Api/Person/FillPlaceholderDob", body);
-            return response?.Result ?? string.Empty;
         }
     }
 }

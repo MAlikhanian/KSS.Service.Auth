@@ -18,13 +18,12 @@ using Xunit;
 namespace KSS.Api.Tests
 {
     /// <summary>
-    /// Self-registration LINKS to an existing Person instead of only inserting one. Order: canonicalise, Resolve
-    /// (read only), then one Auth transaction that commits LAST: on NotFound the user insert, the Person create, then
-    /// link, role, activate; on Match / MatchPlaceholderDob the user insert already linked, then role. A placeholder
-    /// date of birth is filled only after the commit, and a failed fill never fails the sign-up. A failed attempt
-    /// leaves no Auth user; a Person it created carries the entered date of birth, so the retry's Resolve returns
-    /// Match and links it: never a second Person.
-    /// The Person side is a stub that follows Person's signup contract (Lindsay, 29 Nov, 7f362b6b).
+    /// Self-registration LINKS to an existing Person instead of only inserting one, by the national code alone (no
+    /// date of birth). Order: canonicalise, Resolve (read only), then one Auth transaction that commits LAST: on
+    /// NotFound the user insert, the Person create, then link, role, activate; on Match the user insert already
+    /// linked, then role. Ambiguous refuses. A failed attempt leaves no Auth user; a Person it created is found by
+    /// its code on the retry (Match) and linked: never a second Person.
+    /// The Person side is a stub that follows Person's signup contract (NotFound / Match / Ambiguous).
     /// </summary>
     public class RegistrationOrderTests
     {
@@ -53,16 +52,13 @@ namespace KSS.Api.Tests
             public List<bool> InsertSaveFlags { get; } = new();
             public List<Guid> RolesAssigned { get; } = new();
             public int FailCommitTimes { get; set; }
-            public Exception? FailFill { get; set; }
-            public string? FillAnswer { get; set; }
 
             // Person stub state
             public List<StubPerson> People { get; } = new();
             public List<string> PersonCalls { get; } = new();
             public List<string> ResolvedWith { get; } = new();
             public List<string> CreatedWithCode { get; } = new();
-            public List<DateOnly> CreatedWithDob { get; } = new();
-            public List<(Guid PersonId, DateOnly Dob, Guid UserId)> Fills { get; } = new();
+            public List<DateTime?> CreatedWithDob { get; } = new();
             /// <summary>Overrides the stub's verdicts in order (one per Resolve call); then the stub decides.</summary>
             public Queue<SignupResolveResult> ScriptedResolves { get; } = new();
             /// <summary>Runs just before a create is applied, e.g. to simulate a parallel sign-up.</summary>
@@ -79,7 +75,7 @@ namespace KSS.Api.Tests
                 yield return canonical[(i + 1)..];
         }
 
-        private static SignupResolveResult StubResolve(World w, string sent, DateOnly dob)
+        private static SignupResolveResult StubResolve(World w, string sent)
         {
             w.ResolvedWith.Add(sent);
             if (w.ScriptedResolves.Count > 0) return w.ScriptedResolves.Dequeue();
@@ -88,9 +84,7 @@ namespace KSS.Api.Tests
             var hits = w.People.Where(p => variants.Contains(p.StoredCode)).ToList();
             if (hits.Count == 0) return new(SignupResolution.NotFound, null, canonical);
             if (hits.Count > 1) return new(SignupResolution.Ambiguous, null, canonical);
-            var p = hits[0];
-            if (p.DateOfBirth == Placeholder) return new(SignupResolution.MatchPlaceholderDob, p.Id, canonical);
-            return p.DateOfBirth == dob ? new(SignupResolution.Match, p.Id, canonical) : new(SignupResolution.Mismatch, null, canonical);
+            return new(SignupResolution.Match, hits[0].Id, canonical);   // any stored date of birth: no DOB to compare
         }
 
         private sealed class Tx(World w) : IRepositoryTransaction
@@ -167,7 +161,7 @@ namespace KSS.Api.Tests
                 {
                     case nameof(IPersonApiClient.ResolveForSignupAsync):
                         w.Events.Add("resolve");
-                        return Task.FromResult(StubResolve(w, (string)a![0]!, (DateOnly)a[1]!));
+                        return Task.FromResult(StubResolve(w, (string)a![0]!));
 
                     case nameof(IPersonApiClient.CreatePersonAsync):
                     {
@@ -179,27 +173,10 @@ namespace KSS.Api.Tests
                         var variants = Variants(canonical).ToHashSet();
                         if (w.People.Any(p => variants.Contains(p.StoredCode)))
                             throw new BusinessRuleException("DUPLICATE_NATIONAL_ID");   // the unique index
-                        var dob = DateOnly.FromDateTime(req.DateOfBirth);
-                        w.CreatedWithDob.Add(dob);
-                        var person = new StubPerson(Guid.CreateVersion7(), canonical, dob);
+                        w.CreatedWithDob.Add(req.DateOfBirth);
+                        var person = new StubPerson(Guid.CreateVersion7(), canonical, req.DateOfBirth is DateTime d ? DateOnly.FromDateTime(d) : Placeholder);
                         w.People.Add(person);
-                        return Task.FromResult(new PersonDto { Id = person.Id, NationalId = canonical, DateOfBirth = req.DateOfBirth });
-                    }
-
-                    case nameof(IPersonApiClient.FillPlaceholderDobAsync):
-                    {
-                        w.Events.Add("person-fill");
-                        if (w.FailFill != null) throw w.FailFill;
-                        var id = (Guid)a![0]!;
-                        var dob = (DateOnly)a[1]!;
-                        var userId = (Guid)a[2]!;
-                        w.Fills.Add((id, dob, userId));
-                        if (w.FillAnswer != null) return Task.FromResult(w.FillAnswer);
-                        var i = w.People.FindIndex(p => p.Id == id);
-                        if (w.People[i].DateOfBirth == dob) return Task.FromResult("AlreadyFilled");
-                        if (w.People[i].DateOfBirth != Placeholder) return Task.FromResult("NotPlaceholder");
-                        w.People[i] = w.People[i] with { DateOfBirth = dob };
-                        return Task.FromResult("Filled");
+                        return Task.FromResult(new PersonDto { Id = person.Id, NationalId = canonical });
                     }
 
                     default:
@@ -270,14 +247,13 @@ namespace KSS.Api.Tests
         private static readonly string Code = Codes.Valid("001234567");
         private static readonly DateOnly Dob = new(1985, 3, 2);
 
-        private static RegisterRequestDto Request(string? code = null, DateOnly? dob = null, string email = "new.user@example.test") => new()
+        private static RegisterRequestDto Request(string? code = null, string email = "new.user@example.test") => new()
         {
             Username = code ?? Code,
             Email = email,
             Password = "a-good-password",
             FirstName = "First",
             LastName = "Last",
-            DateOfBirth = dob ?? Dob,
         };
 
         private static void AssertNoPii(TestLog log)
@@ -302,7 +278,7 @@ namespace KSS.Api.Tests
         // ── NotFound: the only insert (E2E-1) ────────────────────────────────────────────────────────────────────
 
         [Fact]
-        public async Task NotFound_resolves_first_then_inserts_creates_with_the_entered_dob_links_and_commits_last()
+        public async Task NotFound_resolves_first_then_inserts_creates_links_and_commits_last()
         {
             var (service, w, log) = Make();
 
@@ -310,15 +286,14 @@ namespace KSS.Api.Tests
 
             Assert.Equal(new[] { "resolve", "begin", "user-insert", "person-create", "user-update", "save", "role", "commit" }, w.Events);
             var person = Assert.Single(w.People);
-            Assert.Equal(new[] { Dob }, w.CreatedWithDob);            // the entered DOB, never a default
+            Assert.Equal(new DateTime?[] { null }, w.CreatedWithDob);   // no date of birth sent: Person records its own
             var user = Assert.Single(w.CommittedUsers);
             Assert.Equal(person.Id, user.PersonId);
             Assert.True(user.IsActive);
             Assert.Equal(Code, user.Username);
             Assert.Equal(person.Id, dto.PersonId);
-            Assert.Empty(w.Fills);
             Assert.DoesNotContain(log.Entries, e => e.Level >= LogLevel.Warning);
-            Assert.Equal($"SignupLinkAudit action=link user={user.Id} person={person.Id} result=NotFound fill=False ip=203.0.113.7 nationalId=001•••••79", Link(log));
+            Assert.Equal($"SignupLinkAudit action=link user={user.Id} person={person.Id} result=NotFound ip=203.0.113.7 nationalId=001•••••79", Link(log));
             AssertNoPii(log);
         }
 
@@ -397,7 +372,7 @@ namespace KSS.Api.Tests
             Assert.Empty(w.PersonCalls);
         }
 
-        // ── Match / MatchPlaceholderDob: link, no insert (E2E-2, E2E-4) ──────────────────────────────────────────
+        // ── Match: link by code, no insert (E2E-2) ────────────────────────────────────────────
 
         [Fact]
         public async Task Match_inserts_the_user_already_linked_and_writes_nothing_to_Person()
@@ -414,7 +389,7 @@ namespace KSS.Api.Tests
             Assert.True(user.IsActive);
             Assert.Equal(new[] { staff }, w.People);                   // untouched
             Assert.Equal(new[] { nameof(IPersonApiClient.ResolveForSignupAsync) }, w.PersonCalls);
-            Assert.Contains("result=Match fill=False", Link(log));
+            Assert.Contains("result=Match ip=", Link(log));
         }
 
         [Fact]
@@ -430,82 +405,37 @@ namespace KSS.Api.Tests
             Assert.Equal(staff.Id, Assert.Single(w.CommittedUsers).PersonId);
         }
 
-        [Fact]
-        public async Task MatchPlaceholderDob_links_and_commits_THEN_fills_the_entered_dob()
+        [Theory]
+        [InlineData("placeholder")]
+        [InlineData("real")]
+        public async Task Match_links_by_code_alone_whatever_date_of_birth_Person_stores(string stored)
         {
-            var (service, w, log) = Make();
-            var staff = new StubPerson(Guid.CreateVersion7(), Code, Placeholder);
+            var (service, w, _) = Make();
+            var staff = new StubPerson(Guid.CreateVersion7(), Code, stored == "placeholder" ? Placeholder : new DateOnly(1970, 6, 6));
             w.People.Add(staff);
 
             await service.RegisterAsync(Request());
 
-            Assert.Equal(new[] { "resolve", "begin", "user-insert-linked", "save", "role", "commit", "person-fill" }, w.Events);
-            var user = Assert.Single(w.CommittedUsers);
-            Assert.Equal(new[] { (staff.Id, Dob, user.Id) }, w.Fills);
-            Assert.Equal(Dob, Assert.Single(w.People).DateOfBirth);
-            Assert.Contains("result=MatchPlaceholderDob fill=True", Link(log));
-            Assert.Contains(log.Entries, e => e.Level == LogLevel.Information && e.Text.StartsWith("SignupLinkAudit action=fill") && e.Text.EndsWith("result=Filled"));
-            AssertNoPii(log);
+            Assert.Equal(staff.Id, Assert.Single(w.CommittedUsers).PersonId);
+            Assert.Equal(new[] { staff }, w.People);                   // nothing written to Person, no fill
+            Assert.Equal(new[] { nameof(IPersonApiClient.ResolveForSignupAsync) }, w.PersonCalls);
         }
+
+        // ── refusals: nothing written ────────────────────────────────────────────────────────────────────────────
 
         [Fact]
-        public async Task A3_a_failed_fill_does_not_fail_the_signup_and_is_logged()
+        public async Task Ambiguous_returns_the_neutral_code_and_writes_nothing()
         {
             var (service, w, log) = Make();
-            w.People.Add(new StubPerson(Guid.CreateVersion7(), Code, Placeholder));
-            w.FailFill = new HttpRequestException("Person unreachable");
-
-            var dto = await service.RegisterAsync(Request());
-
-            Assert.NotNull(dto);
-            Assert.Single(w.CommittedUsers);
-            Assert.Contains(log.Entries, e => e.Level == LogLevel.Warning && e.Text.Contains("action=fill-failed") && e.Text.Contains("HttpRequestException"));
-        }
-
-        [Fact]
-        public async Task A3_NotPlaceholder_is_a_warning_and_the_signup_stands()
-        {
-            var (service, w, log) = Make();
-            w.People.Add(new StubPerson(Guid.CreateVersion7(), Code, Placeholder));
-            w.FillAnswer = "NotPlaceholder";
-
-            await service.RegisterAsync(Request());
-
-            Assert.Single(w.CommittedUsers);
-            Assert.Contains(log.Entries, e => e.Level == LogLevel.Warning && e.Text.EndsWith("result=NotPlaceholder"));
-        }
-
-        [Fact]
-        public async Task Control_a_link_branch_commit_failure_sends_no_fill()
-        {
-            var (service, w, _) = Make();
-            w.People.Add(new StubPerson(Guid.CreateVersion7(), Code, Placeholder));
-            w.FailCommitTimes = 1;
-
-            await Assert.ThrowsAsync<InvalidOperationException>(() => service.RegisterAsync(Request()));
-
-            Assert.Empty(w.Fills);
-            Assert.Empty(w.CommittedUsers);
-            Assert.Equal(Placeholder, w.People.Single().DateOfBirth);
-        }
-
-        // ── refusals: nothing written (E2E-5, E2E-6) ─────────────────────────────────────────────────────────────
-
-        [Theory]
-        [InlineData("mismatch")]
-        [InlineData("ambiguous")]
-        public async Task Mismatch_and_Ambiguous_return_one_neutral_code_and_write_nothing(string kind)
-        {
-            var (service, w, log) = Make();
-            w.People.Add(new StubPerson(Guid.CreateVersion7(), Code, new DateOnly(1970, 6, 6)));
-            if (kind == "ambiguous") w.People.Add(new StubPerson(Guid.CreateVersion7(), "12345679", Dob));
+            w.People.Add(new StubPerson(Guid.CreateVersion7(), Code, Dob));
+            w.People.Add(new StubPerson(Guid.CreateVersion7(), Code.TrimStart('0'), Dob));   // the same human, stored twice
 
             var ex = await Assert.ThrowsAsync<BusinessRuleException>(() => service.RegisterAsync(Request(), clientIp: "not an ip"));
 
             Assert.Equal("SIGNUP_NEEDS_REVIEW", ex.Message);
             Assert.Equal(new[] { "resolve" }, w.Events);               // no transaction, no write
             Assert.Empty(w.CommittedUsers);
-            Assert.Equal($"SignupLinkAudit action=refused code=SIGNUP_NEEDS_REVIEW detail={kind} ip=unknown nationalId=001•••••79", Refusal(log));
+            Assert.Equal("SignupLinkAudit action=refused code=SIGNUP_NEEDS_REVIEW detail=ambiguous ip=unknown nationalId=001•••••79", Refusal(log));
             AssertNoPii(log);
         }
 
@@ -550,19 +480,6 @@ namespace KSS.Api.Tests
             Assert.Empty(w.PersonCalls);
         }
 
-        [Fact]
-        public async Task A_missing_or_future_date_of_birth_is_refused_before_Person_is_asked()
-        {
-            var (service, w, _) = Make();
-            var missing = Request();
-            missing.DateOfBirth = null;
-
-            Assert.Equal("INVALID_DATE_OF_BIRTH", (await Assert.ThrowsAsync<BusinessRuleException>(() => service.RegisterAsync(missing))).Message);
-            Assert.Equal("INVALID_DATE_OF_BIRTH", (await Assert.ThrowsAsync<BusinessRuleException>(
-                () => service.RegisterAsync(Request(dob: DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1))))).Message);
-            Assert.Empty(w.PersonCalls);
-        }
-
         // ── the retry: commit last, Resolve links the leftover Person (E2E-3) ────────────────────────────────────
 
         [Fact]
@@ -573,9 +490,8 @@ namespace KSS.Api.Tests
 
             await Assert.ThrowsAsync<InvalidOperationException>(() => service.RegisterAsync(Request()));
 
-            // attempt 1: Person exists with the ENTERED dob, no Auth user, logged once by id
+            // attempt 1: the Person exists, no Auth user, logged once by id
             var leftover = Assert.Single(w.People);
-            Assert.Equal(Dob, leftover.DateOfBirth);
             Assert.Empty(w.CommittedUsers);
             var error = Assert.Single(log.Entries, e => e.Level >= LogLevel.Error);
             Assert.Contains(leftover.Id.ToString(), error.Text);
@@ -606,19 +522,6 @@ namespace KSS.Api.Tests
             w.FailRole = null;
             await service.RegisterAsync(Request());
             Assert.Equal(w.People.Single().Id, Assert.Single(w.CommittedUsers).PersonId);
-        }
-
-        [Fact]
-        public async Task Control_without_the_entered_dob_on_create_the_retry_would_be_refused()
-        {
-            // Revert control for E2E-3: if the create had stored the 1990 placeholder... no: if it stored a DIFFERENT
-            // date than the one entered, the retry's Resolve would be Mismatch and the person stuck. The stub proves
-            // the gate test depends on the entered DOB reaching the create.
-            var (service, w, _) = Make();
-            w.People.Add(new StubPerson(Guid.CreateVersion7(), Code, new DateOnly(1990, 1, 2)));
-
-            var ex = await Assert.ThrowsAsync<BusinessRuleException>(() => service.RegisterAsync(Request()));
-            Assert.Equal("SIGNUP_NEEDS_REVIEW", ex.Message);
         }
 
         // ── a parallel sign-up between Resolve and create (A2) ───────────────────────────────────────────────────
@@ -678,8 +581,6 @@ namespace KSS.Api.Tests
         [Theory]
         [InlineData("NotFound", false, SignupResolution.NotFound)]
         [InlineData("Match", true, SignupResolution.Match)]
-        [InlineData("MatchPlaceholderDob", true, SignupResolution.MatchPlaceholderDob)]
-        [InlineData("Mismatch", false, SignupResolution.Mismatch)]
         [InlineData("Ambiguous", false, SignupResolution.Ambiguous)]
         public void The_exact_verdict_names_parse(string wire, bool withPerson, SignupResolution expected)
         {
@@ -693,12 +594,14 @@ namespace KSS.Api.Tests
         [Theory]
         [InlineData("match", true)]                // case is exact
         [InlineData("1", true)]                    // no numeric enum values
-        [InlineData("MatchUnverifiedDob", true)]   // the superseded name
+        [InlineData("MatchUnverifiedDob", true)]   // retired names: refused, never mapped
+        [InlineData("MatchPlaceholderDob", true)]
+        [InlineData("Mismatch", false)]
         [InlineData("Exists", false)]
         [InlineData("", false)]
         [InlineData("Match", false)]               // Match without a PersonId
         [InlineData("NotFound", true)]             // NotFound with a PersonId
-        [InlineData("Mismatch", true)]             // a refusal never names a Person
+        [InlineData("Ambiguous", true)]            // a refusal never names a Person
         public void Anything_else_on_the_wire_is_refused_before_any_write(string wire, bool withPerson)
         {
             Assert.Throws<InvalidOperationException>(() => PersonApiClient.Validate(
@@ -715,39 +618,47 @@ namespace KSS.Api.Tests
         }
 
         [Fact]
-        public void The_register_dto_requires_dateOfBirth_and_reads_yyyy_MM_dd()
+        public void The_Person_wire_bodies_use_the_contract_field_names()
         {
-            var prop = typeof(RegisterRequestDto).GetProperty(nameof(RegisterRequestDto.DateOfBirth))!;
-            Assert.NotNull(prop.GetCustomAttribute<RequiredAttribute>());
-
             var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
-            var dto = JsonSerializer.Deserialize<RegisterRequestDto>("{\"username\":\"" + Code + "\",\"dateOfBirth\":\"1985-03-02\"}", web)!;
-            Assert.Equal(Dob, dto.DateOfBirth);
-
-            var none = JsonSerializer.Deserialize<RegisterRequestDto>("{\"username\":\"" + Code + "\"}", web)!;
-            var results = new List<ValidationResult>();
-            Assert.False(System.ComponentModel.DataAnnotations.Validator.TryValidateObject(none, new ValidationContext(none), results, validateAllProperties: true));
-            Assert.Contains(results, r => r.MemberNames.Contains(nameof(RegisterRequestDto.DateOfBirth)));
+            var resolve = JsonSerializer.Serialize(new SignupResolveRequestDto { NationalId = Code }, web);
+            Assert.Equal("{\"nationalId\":\"" + Code + "\"}", resolve);   // no date of birth on the wire
+            var id = Guid.CreateVersion7();
+            var back = JsonSerializer.Deserialize<SignupResolveResponseDto>($"{{\"result\":\"Match\",\"personId\":\"{id}\",\"nationalId\":\"{Code}\"}}", web)!;
+            Assert.Equal(("Match", (Guid?)id, Code), (back.Result, back.PersonId, back.NationalId));
         }
 
         [Fact]
-        public void The_Person_wire_bodies_use_Lindsays_field_names()
+        public void The_register_dto_has_no_date_of_birth_and_ignores_one_sent_by_an_older_client()
         {
+            Assert.Null(typeof(RegisterRequestDto).GetProperty("DateOfBirth", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase));
             var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
-            var resolve = JsonSerializer.Serialize(new SignupResolveRequestDto { NationalId = Code, DateOfBirth = "1985-03-02" }, web);
-            Assert.Equal("{\"nationalId\":\"" + Code + "\",\"dateOfBirth\":\"1985-03-02\"}", resolve);
-            var id = Guid.CreateVersion7(); var user = Guid.CreateVersion7();
-            var fill = JsonSerializer.Serialize(new FillPlaceholderDobRequestDto { PersonId = id, DateOfBirth = "1985-03-02", UserId = user }, web);
-            Assert.Equal($"{{\"personId\":\"{id}\",\"dateOfBirth\":\"1985-03-02\",\"userId\":\"{user}\"}}", fill);
-            var back = JsonSerializer.Deserialize<SignupResolveResponseDto>($"{{\"result\":\"Match\",\"personId\":\"{id}\",\"nationalId\":\"{Code}\"}}", web)!;
-            Assert.Equal(("Match", (Guid?)id, Code), (back.Result, back.PersonId, back.NationalId));
+            var dto = JsonSerializer.Deserialize<RegisterRequestDto>("{\"username\":\"" + Code + "\",\"dateOfBirth\":\"1985-03-02\"}", web)!;
+            Assert.Equal(Code, dto.Username);
+        }
+
+        [Fact]
+        public void The_create_body_leaves_out_an_unknown_date_of_birth_and_carries_a_known_one()
+        {
+            var unknown = PersonApiClient.BuildCreatePayload(new CreatePersonRequestDto { NationalId = Code, FirstName = "F", LastName = "L" });
+            Assert.False(unknown.ContainsKey("dateOfBirth"));
+            var json = JsonSerializer.Serialize(unknown, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            Assert.DoesNotContain("dateOfBirth", json);
+            Assert.DoesNotContain("1990", json);
+            Assert.Contains("\"nationalId\":\"" + Code + "\"", json);
+            Assert.Contains("\"translations\":[{\"languageId\":12,\"firstName\":\"F\",\"lastName\":\"L\",\"fatherName\":null}]", json);
+
+            // control: a known date is carried as a calendar date
+            var known = PersonApiClient.BuildCreatePayload(new CreatePersonRequestDto { NationalId = Code, DateOfBirth = new DateTime(1985, 3, 2) });
+            Assert.Equal("1985-03-02", known["dateOfBirth"]);
         }
 
         [Fact]
         public void No_Auth_path_can_delete_or_merge_a_Person()
         {
             var members = typeof(IPersonApiClient).GetMethods().Select(m => m.Name).OrderBy(n => n).ToList();
-            Assert.Equal(new[] { "CreatePersonAsync", "FillPlaceholderDobAsync", "ResolveForSignupAsync" }, members);
+            Assert.Equal(new[] { "CreatePersonAsync", "ResolveForSignupAsync" }, members);
+            Assert.DoesNotContain(members, n => n.Contains("Fill", StringComparison.OrdinalIgnoreCase));   // no Person write on the link path
             Assert.DoesNotContain(members, n => n.Contains("Delete", StringComparison.OrdinalIgnoreCase)
                                              || n.Contains("Remove", StringComparison.OrdinalIgnoreCase)
                                              || n.Contains("Merge", StringComparison.OrdinalIgnoreCase)
@@ -826,7 +737,8 @@ namespace KSS.Api.Tests
         {
             var clock = new ManualClock();
             var (service, w, log) = Make(Limiter(clock, perIp: 1000, perCode: 1));
-            w.People.Add(new StubPerson(Guid.CreateVersion7(), Code, new DateOnly(1970, 6, 6)));   // first attempt: Mismatch
+            w.People.Add(new StubPerson(Guid.CreateVersion7(), Code, Dob));
+            w.People.Add(new StubPerson(Guid.CreateVersion7(), Code.TrimStart('0'), Dob));          // first attempt: Ambiguous
 
             await Assert.ThrowsAsync<BusinessRuleException>(() => service.RegisterAsync(Request(), clientIp: "203.0.113.7"));
             w.PersonCalls.Clear();
