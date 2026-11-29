@@ -10,7 +10,8 @@ namespace KSS.Service.IService
         MarkEmailVerified,
         MarkPhoneVerified,
         SetActive,
-        RevokeSessions
+        RevokeSessions,
+        UnlinkPerson
     }
 
     /// <summary>

@@ -9,6 +9,9 @@ namespace KSS.Repository.IRepository
         Task<List<string>> GetUserPermissionsAsync(Guid userId);
         Task AssignDefaultRoleAsync(Guid userId);
 
+        /// <summary>The earliest CreatedAt of the user's live role rows, or null when it has none.</summary>
+        Task<DateTime?> GetFirstRoleAssignedAtAsync(Guid userId);
+
         /// <summary>Starts the transaction self-registration writes its user and role inside.</summary>
         Task<IRepositoryTransaction> BeginRegistrationTransactionAsync();
     }

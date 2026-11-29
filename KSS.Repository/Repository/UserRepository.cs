@@ -79,6 +79,12 @@ namespace KSS.Repository.Repository
             }
         }
 
+        public async Task<DateTime?> GetFirstRoleAssignedAtAsync(Guid userId) =>
+            await _dbContext.UserRoles
+                .Where(ur => ur.UserId == userId && ur.DeletedAt == null)
+                .Select(ur => (DateTime?)ur.CreatedAt)
+                .MinAsync();
+
         public async Task<IRepositoryTransaction> BeginRegistrationTransactionAsync() =>
             new RegistrationTransaction(_dbContext, await _dbContext.Database.BeginTransactionAsync());
 

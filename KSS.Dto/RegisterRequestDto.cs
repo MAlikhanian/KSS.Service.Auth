@@ -29,5 +29,12 @@ namespace KSS.Dto
         public string? Phone { get; set; }
 
         public short? CountryId { get; set; }
+
+        /// <summary>
+        /// Required, yyyy-MM-dd. Sign-up uses it to resolve the national code against an existing Person and
+        /// stores it on a Person it creates; a sign-up never falls back to a default date.
+        /// </summary>
+        [Required]
+        public DateOnly? DateOfBirth { get; set; }
     }
 }

@@ -24,5 +24,11 @@ namespace KSS.Dto
         public Guid? DeletedBy { get; set; }
         public DateTime? DeletedAt { get; set; }
         public bool IsActive { get; set; }
+
+        /// <summary>
+        /// When this account was linked to its Person: the time its first role was assigned, written in the same
+        /// transaction as the link. Filled only by GetCurrentUser; null when the account holds no Person.
+        /// </summary>
+        public DateTime? LinkedAt { get; set; }
     }
 }

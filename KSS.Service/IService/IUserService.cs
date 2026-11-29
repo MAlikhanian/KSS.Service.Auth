@@ -9,8 +9,10 @@ namespace KSS.Service.IService
         /// Registers a user. <paramref name="tenantCompanyId"/> is the company bound
         /// to the hostname the request arrived on, resolved SERVER-SIDE by the
         /// controller — never taken from the request body. Null means no tenant.
+        /// <paramref name="clientIp"/> is the end user's address as the trusted BFF forwarded it, for the audit
+        /// line and the rate limit only; null when unknown.
         /// </summary>
-        Task<UserDto> RegisterAsync(RegisterRequestDto request, Guid? tenantCompanyId = null);
+        Task<UserDto> RegisterAsync(RegisterRequestDto request, Guid? tenantCompanyId = null, string? clientIp = null);
         Task<AuthResponseDto> LoginAsync(LoginRequestDto request, string jwtSecret);
         Task<UserDto?> GetByUsernameAsync(string username);
         Task<UserDto?> GetByEmailAsync(string email);
@@ -35,5 +37,14 @@ namespace KSS.Service.IService
         Task MarkPhoneVerifiedAsync(Guid callerUserId, Guid userId);
         Task SetActiveAsync(Guid callerUserId, Guid userId, bool isActive);
         Task RevokeSessionsAsync(Guid callerUserId, Guid userId);
+
+        /// <summary>
+        /// Admin mistake-fix: detaches the user from its Person (PersonId = null), deactivates it and ends its
+        /// sessions. No Person data changes; a later sign-up can link the same Person again. Audited.
+        /// </summary>
+        Task UnlinkPersonAsync(Guid callerUserId, Guid userId);
+
+        /// <summary>The link time for GetCurrentUser: the first role assignment, or null when not linked.</summary>
+        Task<DateTime?> GetLinkedAtAsync(UserDto user);
     }
 }

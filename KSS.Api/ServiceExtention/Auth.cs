@@ -19,6 +19,7 @@ namespace KSS.Api.ServiceExtention
 
             services.AddScoped<IUserRepository, UserRepository>();
             services.AddScoped<IUserService, UserService>();
+            services.AddSingleton<ISignupRateLimiter, SignupRateLimiter>();
 
             // Role and Permission repositories and services
             services.AddScoped<IRoleRepository, RoleRepository>();

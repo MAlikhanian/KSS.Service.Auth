@@ -4,6 +4,7 @@ using KSS.Dto;
 using KSS.Helper;
 using KSS.Helper.CustomAttribute;
 using KSS.Service.IService;
+using KSS.Service.Service;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
@@ -23,6 +24,13 @@ namespace KSS.Api.Controller
         /// company membership, never a fallback to some default tenant.
         /// </summary>
         private const string TenantHostHeaderName = "X-Tenant-Host";
+
+        /// <summary>
+        /// The end user's address, set by the Shell BFF on its internal call (Auth otherwise sees the BFF pod). Used
+        /// for the sign-up audit line and the per-IP limit only, and parsed as an address or ignored. Without it the
+        /// connection's remote address is used.
+        /// </summary>
+        private const string ClientIpHeaderName = "X-Client-Ip";
 
         private readonly IUserService _userService;
         private readonly IRoleService _roleService;
@@ -56,8 +64,16 @@ namespace KSS.Api.Controller
                     : null;
                 var tenantCompanyId = _tenantHostResolver.ResolveCompanyId(tenantHost);
 
-                var user = await _userService.RegisterAsync(request, tenantCompanyId);
+                var clientIp = Request.Headers.TryGetValue(ClientIpHeaderName, out var ipValue)
+                    ? ipValue.ToString()
+                    : HttpContext.Connection.RemoteIpAddress?.ToString();
+
+                var user = await _userService.RegisterAsync(request, tenantCompanyId, clientIp);
                 return Ok(user);
+            }
+            catch (BusinessRuleException ex) when (ex.Message == UserService.RateLimited)
+            {
+                return StatusCode(429, new { message = ex.Message });
             }
             catch (BusinessRuleException ex)
             {
@@ -130,6 +146,7 @@ namespace KSS.Api.Controller
                     return NotFound(new { message = "User not found" });
                 }
 
+                user.LinkedAt = await _userService.GetLinkedAtAsync(user);
                 return Ok(user);
             }
             catch (Exception ex)
@@ -241,6 +258,28 @@ namespace KSS.Api.Controller
             var callerUserId = GetCallerUserId();
             if (callerUserId == null) return Unauthorized();
             await _userService.SetActiveAsync(callerUserId.Value, userId, dto.IsActive);
+            return NoContent();
+        }
+
+        /// <summary>
+        /// POST /Api/User/UnlinkPerson/{userId} — admin mistake-fix: detach the account from its Person and
+        /// deactivate it. Guarded like every account-administration operation (never on one's own account); no
+        /// Person data changes. Audited by a SignupLinkAudit line.
+        /// </summary>
+        [HttpPost("{userId}")]
+        [HasPermission("Person.Security.Modify")]
+        public async Task<ActionResult> UnlinkPerson(Guid userId)
+        {
+            var callerUserId = GetCallerUserId();
+            if (callerUserId == null) return Unauthorized();
+            try
+            {
+                await _userService.UnlinkPersonAsync(callerUserId.Value, userId);
+            }
+            catch (BusinessRuleException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
             return NoContent();
         }
 

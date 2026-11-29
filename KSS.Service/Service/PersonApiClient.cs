@@ -1,3 +1,4 @@
+using System.Globalization;
 using KSS.Dto;
 using KSS.Helper;
 using KSS.Service.IService;
@@ -63,6 +64,65 @@ namespace KSS.Service.Service
                 // into the same clean 400 + code the rest of signup uses.
                 throw new BusinessRuleException(ex.Message);
             }
+        }
+
+        public async Task<SignupResolveResult> ResolveForSignupAsync(string nationalId, DateOnly dateOfBirth)
+        {
+            var body = new SignupResolveRequestDto
+            {
+                NationalId = nationalId,
+                DateOfBirth = dateOfBirth.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            };
+
+            SignupResolveResponseDto response;
+            try
+            {
+                response = await _apiClient.Post<SignupResolveResponseDto, SignupResolveRequestDto>("Api/Person/ResolveForSignup", body);
+            }
+            catch (UpstreamApiException ex) when (ex.Status >= 400 && ex.Status < 500)
+            {
+                throw new BusinessRuleException(ex.Message);
+            }
+
+            return Validate(response, nationalId);
+        }
+
+        /// <summary>
+        /// Turns the wire answer into a verdict, or throws. Only the exact result names are accepted (no numbers, no
+        /// case folding); PersonId must be present exactly for the two verdicts that name one Person; and Person's
+        /// canonical code must equal the one Auth sent, so the two services never disagree on the key.
+        /// </summary>
+        public static SignupResolveResult Validate(SignupResolveResponseDto? response, string sentCanonicalNationalId)
+        {
+            if (response == null)
+                throw new InvalidOperationException("Person ResolveForSignup returned no body");
+
+            if (!Enum.GetNames<SignupResolution>().Contains(response.Result, StringComparer.Ordinal))
+                throw new InvalidOperationException("Person ResolveForSignup returned an unknown result");
+
+            var result = Enum.Parse<SignupResolution>(response.Result);
+            var namesOnePerson = result is SignupResolution.Match or SignupResolution.MatchPlaceholderDob;
+            var hasPerson = response.PersonId is Guid id && id != Guid.Empty;
+            if (namesOnePerson != hasPerson)
+                throw new InvalidOperationException("Person ResolveForSignup returned a PersonId inconsistent with its result");
+
+            if (!string.Equals(response.NationalId, sentCanonicalNationalId, StringComparison.Ordinal))
+                throw new InvalidOperationException("Person ResolveForSignup canonicalised the national code differently");
+
+            return new SignupResolveResult(result, namesOnePerson ? response.PersonId : null, response.NationalId);
+        }
+
+        public async Task<string> FillPlaceholderDobAsync(Guid personId, DateOnly dateOfBirth, Guid userId)
+        {
+            var body = new FillPlaceholderDobRequestDto
+            {
+                PersonId = personId,
+                DateOfBirth = dateOfBirth.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                UserId = userId,
+            };
+
+            var response = await _apiClient.Post<FillPlaceholderDobResponseDto, FillPlaceholderDobRequestDto>("Api/Person/FillPlaceholderDob", body);
+            return response?.Result ?? string.Empty;
         }
     }
 }

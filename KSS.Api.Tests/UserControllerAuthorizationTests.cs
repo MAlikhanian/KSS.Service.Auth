@@ -31,6 +31,7 @@ namespace KSS.Api.Tests
             ["MarkPhoneVerified"] = Modify,
             ["RevokeSessions"] = Modify,
             ["SetActive"] = Modify,
+            ["UnlinkPerson"] = Modify,
         };
 
         private static IReadOnlyList<MethodInfo> Actions => AuthorizationHarness.ActionsOf(typeof(UserController));
@@ -85,7 +86,7 @@ namespace KSS.Api.Tests
             var actual = Actions.Select(a => a.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
 
             Assert.Equal(expected, actual);
-            Assert.Equal(15, actual.Length);
+            Assert.Equal(16, actual.Length);
         }
 
         [Theory]
