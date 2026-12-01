@@ -38,11 +38,20 @@ namespace KSS.Api.ServiceExtention
             // Register Person API client (uses APIClient helper internally)
             services.AddScoped<IPersonApiClient, PersonApiClient>();
 
+            // The ES256 service token for Person's [ServiceOnly("auth")] routes (ServiceAuth:*). Startup.Configure
+            // builds it before serving, so a bad key (or a missing one while required) refuses to start.
+            services.AddSingleton(_ => ServiceTokenSigner.FromConfiguration(configuration));
+
             // Resolves the signup hostname to its Company from TENANT_HOSTS.
             services.AddSingleton<ITenantHostResolver, TenantHostResolver>();
 
             // Register Captcha service client (verifies altcha payloads against KSS.Service.Captcha)
             services.AddScoped<ICaptchaClient, CaptchaClient>();
+
+            // Development-only captcha test mode (Captcha:DevTestMode). Startup.Configure builds it before serving,
+            // so a request for it outside Development refuses to start.
+            services.AddSingleton(sp => CaptchaDevTestMode.FromConfiguration(
+                configuration, sp.GetRequiredService<IWebHostEnvironment>().EnvironmentName));
 
             return services;
         }

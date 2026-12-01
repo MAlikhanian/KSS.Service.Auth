@@ -39,6 +39,13 @@ namespace KSS.Helper
             httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         }
 
+        /// <summary>For tests: the HTTP handler is supplied.</summary>
+        public APIClient(HttpMessageHandler handler, string baseUrl)
+        {
+            httpClient = new HttpClient(handler) { BaseAddress = new Uri(baseUrl), Timeout = TimeSpan.FromSeconds(30) };
+            httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        }
+
         public APIClient(string baseUrl)
         {
             HttpClientHandler handler = new() { UseDefaultCredentials = true };

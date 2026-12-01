@@ -136,6 +136,7 @@ namespace KSS.Api.Tests
                 .AddInMemoryCollection(new Dictionary<string, string?> { ["CaptchaApi:BaseUrl"] = "http://captcha.test/" })
                 .Build());
             services.AddScoped<ICaptchaClient, CaptchaClient>();
+            services.AddSingleton(CaptchaDevTestMode.Off);   // registered by AddAuthServiceExtention in the app
 
             using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = true });
             using var scope = provider.CreateScope();

@@ -204,6 +204,21 @@ namespace KSS.Api
 
         public void Configure(IApplicationBuilder applicationBuilder, IWebHostEnvironment webHostEnvironment)
         {
+            // Fail closed before anything is served: the captcha test mode outside Development (or a malformed flag)
+            // throws here, and the host refuses to start.
+            var captchaDevTestMode = applicationBuilder.ApplicationServices.GetRequiredService<KSS.Service.Service.CaptchaDevTestMode>();
+            var serviceTokenSigner = applicationBuilder.ApplicationServices.GetRequiredService<KSS.Service.Service.ServiceTokenSigner>();
+            if (!serviceTokenSigner.Enabled)
+                applicationBuilder.ApplicationServices.GetRequiredService<ILogger<Startup>>().LogWarning(
+                    "Service token not configured: Person calls carry no service token.");
+            else
+                applicationBuilder.ApplicationServices.GetRequiredService<ILogger<Startup>>().LogInformation(
+                    "Service token configured: kid={Kid}", serviceTokenSigner.Kid);
+
+            if (captchaDevTestMode.Active)
+                applicationBuilder.ApplicationServices.GetRequiredService<ILogger<Startup>>().LogWarning(
+                    "CAPTCHA DEV TEST MODE IS ON: the known test payload verifies without the captcha service. Development only.");
+
             if (webHostEnvironment.IsDevelopment())
             {
                 applicationBuilder.UseDeveloperExceptionPage();

@@ -8,14 +8,35 @@ namespace KSS.Service.Service
     public class PersonApiClient : IPersonApiClient
     {
         private readonly APIClient _apiClient;
+        private readonly ServiceTokenSigner _serviceToken;
 
-        public PersonApiClient(IConfiguration configuration)
+        public PersonApiClient(IConfiguration configuration, ServiceTokenSigner serviceToken)
         {
             var personApiUrl = configuration["PersonApi:BaseUrl"]
                 ?? configuration["PersonApi__BaseUrl"]
                 ?? "http://localhost:5055";
 
             _apiClient = new APIClient(personApiUrl);
+            _serviceToken = serviceToken;
+        }
+
+        /// <summary>For tests: the transport is supplied.</summary>
+        public PersonApiClient(APIClient apiClient, ServiceTokenSigner serviceToken)
+        {
+            _apiClient = apiClient;
+            _serviceToken = serviceToken;
+        }
+
+        /// <summary>
+        /// Headers for Person's [ServiceOnly("auth")] routes: a FRESH service token per call, when the signer is
+        /// configured. Without a key no Authorization header is sent (harmless while Person's check is dormant).
+        /// </summary>
+        private Dictionary<string, string> ServiceHeaders()
+        {
+            var headers = new Dictionary<string, string>();
+            var token = _serviceToken.CreateToken();
+            if (token != null) headers["Authorization"] = "Bearer " + token;
+            return headers;
         }
 
         public async Task<PersonDto> CreatePersonAsync(CreatePersonRequestDto request, Guid? tenantCompanyId = null)
@@ -31,9 +52,9 @@ namespace KSS.Service.Service
             {
                 // Person's PersonService assigns the new person to X-Company-Id when
                 // present. Sent ONLY here, and only for a host Auth itself resolved.
-                var headers = tenantCompanyId is Guid companyId
-                    ? new Dictionary<string, string> { ["X-Company-Id"] = companyId.ToString() }
-                    : null;
+                var headers = ServiceHeaders();
+                if (tenantCompanyId is Guid companyId)
+                    headers["X-Company-Id"] = companyId.ToString();
 
                 return await _apiClient.Post<PersonDto, object>("Api/Person/AddWithTranslation", payload, headers);
             }
@@ -84,7 +105,7 @@ namespace KSS.Service.Service
             SignupResolveResponseDto response;
             try
             {
-                response = await _apiClient.Post<SignupResolveResponseDto, SignupResolveRequestDto>("Api/Person/ResolveForSignup", body);
+                response = await _apiClient.Post<SignupResolveResponseDto, SignupResolveRequestDto>("Api/Person/ResolveForSignup", body, ServiceHeaders());
             }
             catch (UpstreamApiException ex) when (ex.Status >= 400 && ex.Status < 500)
             {

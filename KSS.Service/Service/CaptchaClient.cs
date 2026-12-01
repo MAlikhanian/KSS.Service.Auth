@@ -9,9 +9,11 @@ namespace KSS.Service.Service
     {
         private readonly HttpClient _httpClient;
         private readonly ILogger<CaptchaClient> _logger;
+        private readonly CaptchaDevTestMode _devTestMode;
 
-        public CaptchaClient(IConfiguration configuration, ILogger<CaptchaClient> logger)
+        public CaptchaClient(IConfiguration configuration, ILogger<CaptchaClient> logger, CaptchaDevTestMode devTestMode)
         {
+            _devTestMode = devTestMode;
             var baseUrl = configuration["CaptchaApi:BaseUrl"]
                 ?? configuration["CaptchaApi__BaseUrl"]
                 ?? "http://localhost:8000";
@@ -28,8 +30,9 @@ namespace KSS.Service.Service
         /// For tests: the HTTP handler is supplied. The container never selects this constructor,
         /// because neither HttpMessageHandler nor Uri is registered as a service.
         /// </summary>
-        public CaptchaClient(HttpMessageHandler handler, Uri baseAddress, ILogger<CaptchaClient> logger)
+        public CaptchaClient(HttpMessageHandler handler, Uri baseAddress, ILogger<CaptchaClient> logger, CaptchaDevTestMode? devTestMode = null)
         {
+            _devTestMode = devTestMode ?? CaptchaDevTestMode.Off;
             _httpClient = new HttpClient(handler)
             {
                 BaseAddress = baseAddress,
@@ -46,6 +49,14 @@ namespace KSS.Service.Service
             {
                 _logger.LogWarning("Captcha verification failed: reason=empty-payload");
                 return false;
+            }
+
+            // Development-only test mode: the one known test payload verifies without the captcha service. Any other
+            // payload, including a wrong one, takes the normal path below.
+            if (_devTestMode.Active && string.Equals(payload, CaptchaDevTestMode.TestPayload, StringComparison.Ordinal))
+            {
+                _logger.LogWarning("Captcha verification bypassed: reason=dev-test-mode");
+                return true;
             }
 
             try
